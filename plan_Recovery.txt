@@ -1,0 +1,2 @@
+0.000: (pick_little_j0_9 m0 stochastic_recovery)  [5.000]
+5.001: (place_little_j0_9 m0)  [3.000]

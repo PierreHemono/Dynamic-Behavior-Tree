@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root BTCPP_format="4" main_tree_to_execute="S2_QTable_Pick">
+    <BehaviorTree ID="S2_QTable_Pick">
+        <Sequence>
+            <RobotConnectAction robot="righty" module="Zivid_position" task="T_ROB1"/>
+            <SetBlackboard output_key="righty_loaded_tool" value="tr2"/>
+            <RestartOnRequest checkpoint="Restart_Checkpoint" max_restarts="1" remaining_restarts="{@s2_restarts_remaining}">
+                <Sequence name="Scan, pick and place bus bar">
+                    <CameraAction code="" routine="camera_scan" detected_objects="/tmp/detected_objects.yaml"/>
+                    <LoadDetectedObjectsAction name="Load Bus Bar Detections" path="/tmp/detected_objects.yaml"/>
+                    <ForeachDetectedObjectDecorator list="{detected_objects.bus_bar}" current="{current}">
+                        <Sequence>
+                            <Fallback name="Nominal pick or Query recovery">
+                                <UpdateKBDecorator predicate_on_success="Pick_Little_done m0" predicate_on_failure="Pick_Little_failed m0" robot="righty">
+                                    <PickLittleAction robot="righty" target="{current}" routine="Pick_Bus_Bar"/>
+                                </UpdateKBDecorator>
+                                <QueryAction name="Bus_Bar_Recovery_R1" selector="QTable" restart_checkpoint="Restart_Checkpoint" remaining_restarts="{@s2_restarts_remaining}" context='json({"domains":["Pick"],"operation":"Pick_Bus_Bar","code":"Pick_Little_failed m0","recovery_step":1})'/>
+                                <QueryAction name="Bus_Bar_Recovery_R2" selector="QTable" restart_checkpoint="Restart_Checkpoint" remaining_restarts="{@s2_restarts_remaining}" context='json({"domains":["Pick"],"operation":"Pick_Bus_Bar","code":"Pick_Little_failed m0","recovery_step":2})'/>
+                            </Fallback>
+                            <UpdateKBDecorator predicate_on_success="Place_Little_done m0" predicate_on_failure="Place_Little_failed m0" robot="righty">
+                                <Switch2 variable="{righty_loaded_tool}" case_1="tr2" case_2="tr1">
+                                    <PlaceLittleAction robot="righty" routine="Place_Bus_Bar"/>
+                                    <PlaceLittleAction robot="righty" routine="Place_Bus_Bar_GR"/>
+                                    <AlwaysFailure/>
+                                </Switch2>
+                            </UpdateKBDecorator>
+                        </Sequence>
+                    </ForeachDetectedObjectDecorator>
+                </Sequence>
+            </RestartOnRequest>
+        </Sequence>
+    </BehaviorTree>
+</root>

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root BTCPP_format="4" main_tree_to_execute="RESTORE_S2_QTable">
+    <BehaviorTree ID="RESTORE_S2_QTable">
+        <Sequence>
+            <RobotConnectAction robot="righty" module="Zivid_position" task="T_ROB1"/>
+            <SetBlackboard output_key="righty_loaded_tool" value="tr2"/>
+            <UpdateKBDecorator predicate_on_success="camera_j0_0_m0_t7_done m0" predicate_on_failure="camera_j0_0_m0_t7_failed m0" robot="righty">
+                <CameraAction code="" routine="camera_scan" detected_objects="/tmp/detected_objects.yaml"/>
+            </UpdateKBDecorator>
+            <LoadDetectedObjectsAction name="Load Bus Bar Detections" path="/tmp/detected_objects.yaml"/>
+            <Script code="s2_processed := false"/>
+            <ForeachDetectedObjectDecorator list="{detected_objects.bus_bar}" current="{current}">
+                <Sequence>
+                    <ScriptCondition code="righty_loaded_tool == 'tr2'"/>
+                    <UpdateKBDecorator predicate_on_success="pick_little_j0_9_done m0" predicate_on_failure="pick_little_j0_9_failed m0" robot="righty">
+                        <PickLittleAction name="pick_little_j0_9" robot="righty" target="{current}" routine="Pick_Bus_Bar"/>
+                    </UpdateKBDecorator>
+                    <UpdateKBDecorator predicate_on_success="place_little_j0_9_done m0" predicate_on_failure="place_little_j0_9_failed m0" robot="righty">
+                        <Switch2 variable="{righty_loaded_tool}" case_1="tr2" case_2="tr1">
+                            <PlaceLittleAction robot="righty" routine="Place_Bus_Bar"/>
+                            <PlaceLittleAction robot="righty" routine="Place_Bus_Bar_GR"/>
+                            <AlwaysFailure/>
+                        </Switch2>
+                    </UpdateKBDecorator>
+                    <Script code="s2_processed = true"/>
+                </Sequence>
+            </ForeachDetectedObjectDecorator>
+            <ScriptCondition code="s2_processed == true"/>
+        </Sequence>
+    </BehaviorTree>
+</root>

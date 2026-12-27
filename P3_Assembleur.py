@@ -1,575 +1,2112 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os
-import collections
+"""
+RESTORE - Stochastic V1
+
+P3 - Automatic Behavior Tree assembly from POPF temporal plans.
+
+Python 3.8+
+BehaviorTree.CPP v4
+Without ROS dependencies.
+"""
+
+import argparse
+import json
+import math
 import re
-import rospy
+import xml.etree.ElementTree as ET
 
-# Définition de la knowledge_base
-knowledge_base = {
-    "OP11": {"pick_aruco_frame": 581, "place_aruco_frame": 584},
-    "OP12": {"pick_aruco_frame": 582, "place_aruco_frame": 584},
-    "OP13": {"pick_aruco_frame": 579, "place_aruco_frame": 584},
-    "OP14": {"pick_aruco_frame": 578, "place_aruco_frame": 584},
-    "OP15": {"pick_aruco_frame": 583, "place_aruco_frame": 582},
-    "OP16": {"pick_aruco_frame": 578, "place_aruco_frame": 584},
-    "OP21": {"pick_aruco_frame": 584, "place_aruco_frame": 585},
-    "OP22": {"pick_aruco_frame": 582, "place_aruco_frame": 592},
-    "OP23": {"pick_aruco_frame": 590, "place_aruco_frame": 590},
-    "OP31": {"pick_aruco_frame": 584, "place_aruco_frame": 584},
-    "OP32": {"pick_aruco_frame": 583, "place_aruco_frame": 582},
-    "OP33": {"pick_aruco_frame": 578, "place_aruco_frame": 579},
-    "OP41": {"pick_aruco_frame": 583, "place_aruco_frame": 584},
-    "OP42": {"pick_aruco_frame": 583, "place_aruco_frame": 583},
-    "OP43": {"pick_aruco_frame": 579, "place_aruco_frame": 579},
-    "OP44": {"pick_aruco_frame": 578, "place_aruco_frame": 584},
-    "OP45": {"pick_aruco_frame": 583, "place_aruco_frame": 582},
-    "OP46": {"pick_aruco_frame": 578, "place_aruco_frame": 584},
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional
+from xml.sax.saxutils import quoteattr
+
+
+# ============================================================
+# 1. Robot bindings and execution configuration
+# ============================================================
+
+TREE_ID = "Mitsubishi_Dismantling"
+
+S2_TREE_ID = "S2_QTable_Pick"
+
+CHECKPOINT = "Restart_Checkpoint"
+
+RESTARTS = "{@s2_restarts_remaining}"
+
+DETECTIONS = "/tmp/detected_objects.yaml"
+
+
+@dataclass(frozen=True)
+class PickBinding:
+
+    robot: str
+    pick: str
+    place: str
+    alternate_tool: str
+    alternate_place: str
+
+
+# Mapping between machine, physical component and initial tool.
+
+PICK_BINDINGS = {
+
+    ("m0", "bus_bar", "tr2"): PickBinding(
+        "righty",
+        "Pick_Bus_Bar",
+        "Place_Bus_Bar",
+        "tr1",
+        "Place_Bus_Bar_GR"
+    )
+
 }
 
-# Définition de l'ordre des paramètres pour chaque prédicat (ordre complet)
-ALL_PREDICATE_PARAMETER_ORDER = {
-    "at": ["a", "l"],
-    "tool_at": ["t", "l"],
-    "holding": ["a", "t"],
-    "wait_done": ["a"],
-    "can_operate": ["t", "op"],
-    # Les prédicats pick_opXX_done, place_opXX_done et move_to_<destination>_done seront ajoutés dynamiquement
+
+# ============================================================
+# RESTORE - Stochastic V1
+# Mapping between operation families and physical components
+# ============================================================
+
+# An exact operation binding takes priority over the family.
+
+RESTORE_PROFILES = {
+
+    ("m0", "pick_little"): ("bus_bar", "tr2")
+
 }
 
-# Mapping des localisations à leurs localisations opposées
-opposite_location = {
-    "loc_workstation": "loc_base",
-    "loc_base": "loc_workstation",
-    # Ajoutez d'autres mappings si nécessaire
-}
 
-def parse_pddl_plan(plan_file):
-    actions = collections.OrderedDict()
-    tools_in_plan = set()
-    tool_to_op = {}
-    pattern = r'^\s*(\d+\.\d+):\s*\(([\w-]+)([^)]*)\)\s*\[\d+\.\d+\]'
-    with open(plan_file, 'r') as file:
-        for line in file:
-            line = line.strip()
-            if not line or line.startswith(';'):  # Ignorer les lignes vides et les commentaires
+# ============================================================
+# 2. Supported action families
+# ============================================================
+
+S2_ACTIONS = (
+    "camera_scan",
+    "pick_little",
+    "place_little"
+)
+
+
+SIMPLE_OPERATION_PREFIXES = (
+    "unscrew_nut_",
+    "unscrew_phillips_",
+    "cut_",
+    "unplug_",
+)
+
+
+PICK_PREFIXES = (
+    "pick_big_",
+    "pick_little_",
+    "pick_module_",
+)
+
+
+PLACE_PREFIXES = (
+    "place_big_",
+    "place_little_",
+    "place_module_",
+)
+
+
+RECOVERY_PREFIXES = (
+    "recovery_blocking_screw",
+    "recovery_blocking_cable",
+    "recovery_blocking_connector",
+    "recovery_blocking_zip_tie",
+)
+
+
+# RESTORE execution modes
+
+MODES = (
+    "nominal",
+    "stochastic_recovery"
+)
+
+
+# Generic recognition of Pick operations.
+# Examples:
+# pick_little_j0_9
+# pick_little_j0_25
+# pick_little_j3_42
+
+RESTORE_PICK_RE = re.compile(
+    r"(pick_little)_(j\d+_\d+)"
+)
+
+
+# ============================================================
+# 3. POPF temporal plan line format
+# ============================================================
+
+PLAN_LINE_RE = re.compile(
+    r"^(\d+(?:\.\d+)?):\s*"
+    r"\(([\w-]+)([^)]*)\)\s*"
+    r"\[(\d+(?:\.\d+)?)\]\s*(?:;.*)?$"
+)
+
+
+# ============================================================
+# 4. Individual plan action
+# ============================================================
+
+@dataclass(frozen=True)
+class PlanAction:
+
+    time: float
+    name: str
+    params: List[str]
+    duration: float
+
+    @property
+    def is_camera(self) -> bool:
+
+        return self.name.startswith("camera_")
+
+    @property
+    def is_wait(self) -> bool:
+
+        return self.name.startswith("wait_")
+
+    @property
+    def is_tool_load(self) -> bool:
+
+        return self.name.startswith("tool_load_")
+
+    @property
+    def is_tool_unload(self) -> bool:
+
+        return self.name.startswith("tool_unload_")
+
+    @property
+    def is_simple_operation(self) -> bool:
+
+        return self.name.startswith(
+            SIMPLE_OPERATION_PREFIXES
+        )
+
+    @property
+    def is_pick(self) -> bool:
+
+        return (
+            self.name == "pick_little"
+            or self.name.startswith(PICK_PREFIXES)
+        )
+
+    @property
+    def is_place(self) -> bool:
+
+        return (
+            self.name == "place_little"
+            or self.name.startswith(PLACE_PREFIXES)
+        )
+
+    @property
+    def is_control(self) -> bool:
+
+        return self.name == "control"
+
+    @property
+    def is_recovery(self) -> bool:
+
+        return self.name.startswith(
+            RECOVERY_PREFIXES
+        )
+
+    @property
+    def instance_name(self) -> str:
+
+        """
+        Generate unique identifiers for generic operations.
+        """
+
+        if (
+            self.is_control or self.is_recovery
+        ) and len(self.params) >= 2:
+
+            return (
+                f"{self.name}_"
+                f"{self.params[0]}_"
+                f"{self.params[1]}"
+            )
+
+        return self.name
+
+
+# ============================================================
+# 5. Logical Behavior Tree action block
+#
+# A. Initial operation
+#    camera -> tool_load -> operation -> tool_unload
+#
+# B. Inspection
+#    control
+#
+# C. Deterministic recovery
+#    recovery -> tool_load -> operation -> tool_unload
+#
+# D. Original S2 operation
+#    camera_scan -> pick_little -> place_little
+#
+# E. RESTORE nominal operation
+#    camera_jX_Y -> pick_little_jX_Y nominal -> place
+#
+# F. RESTORE stochastic recovery
+#    pick_little_jX_Y stochastic_recovery -> place
+# ============================================================
+
+@dataclass(frozen=True)
+class ActionBlock:
+
+    camera: Optional[PlanAction]
+
+    tool_load: Optional[PlanAction]
+
+    body: List[PlanAction]
+
+    tool_unload: Optional[PlanAction]
+
+    # RESTORE - Optional execution mode.
+    # Previous action blocks remain compatible.
+
+    mode: Optional[str] = None
+
+    @property
+    def pick_action(self) -> Optional[PlanAction]:
+
+        return next(
+            (a for a in self.body if a.is_pick),
+            None
+        )
+
+    @property
+    def place_action(self) -> Optional[PlanAction]:
+
+        return next(
+            (
+                a for a in reversed(self.body)
+                if a.is_place
+            ),
+            None
+        )
+
+    @property
+    def is_pick_place(self) -> bool:
+
+        return (
+            self.pick_action is not None
+            and self.place_action is not None
+        )
+
+    @property
+    def is_s2(self) -> bool:
+
+        return (
+            self.tool_load is None
+            and self.is_pick_place
+        )
+
+    @property
+    def is_control(self) -> bool:
+
+        return any(
+            a.is_control for a in self.body
+        )
+
+    @property
+    def is_recovery(self) -> bool:
+
+        return any(
+            a.is_recovery for a in self.body
+        )
+
+    @property
+    def is_simple_operation(self) -> bool:
+
+        return any(
+            a.is_simple_operation for a in self.body
+        )
+
+    @property
+    def operation(self) -> PlanAction:
+
+        if self.is_pick_place:
+
+            return self.place_action
+
+        return next(
+            a for a in self.body
+            if a.is_simple_operation
+        )
+
+
+# ============================================================
+# 6. Read the POPF temporal plan
+# ============================================================
+
+def parse_plan(plan_path: Path) -> List[PlanAction]:
+
+    actions = []
+
+    with Path(plan_path).open(
+        encoding="utf-8-sig"
+    ) as file:
+
+        for number, raw in enumerate(file, 1):
+
+            line = raw.strip()
+
+            # POPF may return several successive solutions.
+            # Keep the last solution.
+
+            if re.search(
+                r";+\s*solution found\s*;*$",
+                line,
+                re.IGNORECASE
+            ):
+
+                actions.clear()
                 continue
-            match = re.match(pattern, line)
-            if match:
-                time = match.group(1)
-                action_name = match.group(2).upper()
-                params_str = match.group(3).strip()
-                params = params_str.split()
-                if not params:
-                    rospy.logwarn("Aucun paramètre trouvé pour l'action : {}".format(line))
-                    continue
 
-                action_key = action_name + "_" + time.replace('.', '_')
-                if "MOVE_TO" in action_name:
-                    if len(params) != 3:
-                        rospy.logerr("Nombre de paramètres incorrect pour MOVE_TO : {}".format(line))
-                        continue
-                    agent, from_location, to_location = params
-                    actions[action_key] = {
-                        "action": "move_to",
-                        "agent": agent,
-                        "from": from_location,
-                        "to": to_location
-                    }
-                elif "PICK" in action_name or "PLACE" in action_name:
-                    agent = params[0]
-                    tool = params[1]
-                    tools_in_plan.add(tool)
-                    # Extraire l'opération complète (OPXX[_suffix]) à partir du nom de l'action ou du nom de l'outil
-                    op_match = re.search(r'(OP\d{2}(?:_\w+)?)', action_name.upper())
-                    if not op_match:
-                        op_match = re.search(r'(OP\d{2}(?:_\w+)?)', tool.upper())
-                    if op_match:
-                        op_key = op_match.group(1)
-                        tool_to_op[tool] = op_key
-                    else:
-                        rospy.logwarn("Impossible d'extraire OPXX du nom de l'action ou de l'outil '{}'".format(tool))
-                        continue
+            # Ignore empty lines and comments.
 
-                    if "PICK" in action_name and len(params) == 3:
-                        location = params[2]
-                    elif "PLACE" in action_name and len(params) == 3:
-                        location = params[2]
-                    else:
-                        location = None
-                    actions[action_key] = {
-                        "action": "pick" if "PICK" in action_name else "place",
-                        "agent": agent,
-                        "tool": tool,
-                        "location": location,
-                        "op_key": op_key  # Ajouter op_key pour une utilisation ultérieure
-                    }
-                elif "WAIT" in action_name:
-                    agent = params[0]
-                    actions[action_key] = {
-                        "action": "wait",
-                        "agent": agent,
-                        "duration": 10.0  # Ajustez la durée si nécessaire
-                    }
-                else:
-                    rospy.logwarn("Action inconnue détectée : {}".format(action_name))
+            if not line or line.startswith(";"):
+
+                continue
+
+            match = PLAN_LINE_RE.fullmatch(line)
+
+            if not match:
+
+                if re.match(
+                    r"^[+-]?[\d.]+\s*:|^\(",
+                    line
+                ):
+
+                    raise ValueError(
+                        f"Invalid POPF line {number}: {line}"
+                    )
+
+                continue
+
+            start, name, params, duration = match.groups()
+
+            start = float(start)
+
+            duration = float(duration)
+
+            params = params.lower().split()
+
+            if not math.isfinite(start + duration):
+
+                raise ValueError(
+                    f"Invalid time at line {number}"
+                )
+
+            if any(
+                not re.fullmatch(r"[\w-]+", p)
+                for p in params
+            ):
+
+                raise ValueError(
+                    f"Invalid POPF arguments at line {number}"
+                )
+
+            name = name.lower().replace("-", "_")
+
+            actions.append(
+                PlanAction(
+                    time=start,
+                    name=name,
+                    params=params,
+                    duration=duration
+                )
+            )
+
+    if not actions:
+
+        raise ValueError(
+            "No POPF actions found."
+        )
+
+    return sorted(
+        actions,
+        key=lambda a: (a.time, a.name)
+    )
+
+
+# ============================================================
+# 7. Transform the plan into logical blocks
+# ============================================================
+
+def check_s2_timing(actions):
+
+    if any(a.duration <= 0 for a in actions):
+
+        raise ValueError(
+            "S2 durations must be positive."
+        )
+
+    for current, following in zip(
+        actions,
+        actions[1:]
+    ):
+
+        if (
+            current.time + current.duration
+            > following.time + 1e-8
+        ):
+
+            raise ValueError(
+                f"Overlapping operations: "
+                f"{current.name} and {following.name}"
+            )
+
+
+# ------------------------------------------------------------
+# 7.1. Original S2 plan
+# ------------------------------------------------------------
+
+def group_s2(actions: List[PlanAction]) -> ActionBlock:
+
+    if tuple(a.name for a in actions) != S2_ACTIONS:
+
+        raise ValueError(
+            "Expected camera_scan, pick_little, place_little."
+        )
+
+    camera, pick, place = actions
+
+    if (
+        tuple(pick.params) not in PICK_BINDINGS
+        or camera.params != pick.params[:2]
+        or place.params != camera.params
+    ):
+
+        raise ValueError(
+            "Invalid S2 binding."
+        )
+
+    check_s2_timing(actions)
+
+    return ActionBlock(
+        camera=camera,
+        tool_load=None,
+        body=[pick, place],
+        tool_unload=None
+    )
+
+
+# ------------------------------------------------------------
+# 7.2. RESTORE physical component identification
+# ------------------------------------------------------------
+
+def binding_key(pick: PlanAction):
+
+    # Original S2 format.
+
+    if pick.name == "pick_little":
+
+        return tuple(pick.params)
+
+    # RESTORE format.
+
+    machine = pick.params[0]
+
+    match = RESTORE_PICK_RE.fullmatch(
+        pick.name
+    )
+
+    if match is None:
+
+        raise ValueError(
+            f"Unsupported Pick operation: {pick.name}"
+        )
+
+    family = match.group(1)
+
+    # First look for an operation-specific profile.
+    # Otherwise use the operation family.
+
+    profile = RESTORE_PROFILES.get(
+        (machine, pick.name),
+        RESTORE_PROFILES.get(
+            (machine, family)
+        )
+    )
+
+    if (
+        not profile
+        or (machine, *profile) not in PICK_BINDINGS
+    ):
+
+        raise ValueError(
+            f"Unknown binding for {machine}, {pick.name}"
+        )
+
+    return (machine, *profile)
+
+
+# ------------------------------------------------------------
+# 7.3. RESTORE - Stochastic V1 blocks
+# ------------------------------------------------------------
+
+def group_restore_blocks(
+    actions: List[PlanAction]
+) -> List[ActionBlock]:
+
+    check_s2_timing(actions)
+
+    blocks = []
+
+    i = 0
+
+    while i < len(actions):
+
+        camera = None
+
+        # Camera acquisition
+
+        if actions[i].is_camera:
+
+            camera = actions[i]
+            i += 1
+
+        if i + 1 >= len(actions):
+
+            raise ValueError(
+                "Incomplete Pick/Place pair."
+            )
+
+        pick = actions[i]
+
+        place = actions[i + 1]
+
+        match = RESTORE_PICK_RE.fullmatch(
+            pick.name
+        )
+
+        if (
+            not match
+            or len(pick.params) != 2
+            or pick.params[1] not in MODES
+        ):
+
+            raise ValueError(
+                f"Invalid Pick: "
+                f"{pick.name} {pick.params}"
+            )
+
+        machine, mode = pick.params
+
+        # Validate robot and component binding.
+
+        binding_key(pick)
+
+        # Preserve the original operation identifier.
+
+        job_id = match.group(2)
+
+        expected_place = f"place_little_{job_id}"
+
+        if (
+            place.name != expected_place
+            or place.params != [machine]
+        ):
+
+            raise ValueError(
+                f"Place does not match "
+                f"{pick.name} on {machine}."
+            )
+
+        # Nominal execution requires a camera acquisition.
+
+        if mode == "nominal":
+
+            if (
+                not camera
+                or camera.params != [machine, camera.name]
+                or not re.fullmatch(
+                    r"camera_j\d+_\d+_"
+                    + re.escape(machine)
+                    + r"_t\d+",
+                    camera.name
+                )
+            ):
+
+                raise ValueError(
+                    f"Missing or invalid camera "
+                    f"before {pick.name}."
+                )
+
+        # Recovery execution reuses the failed target.
+
+        elif camera or blocks:
+
+            raise ValueError(
+                "Recovery must start the plan "
+                "without a new scan."
+            )
+
+        blocks.append(
+            ActionBlock(
+                camera=camera,
+                tool_load=None,
+                body=[pick, place],
+                tool_unload=None,
+                mode=mode
+            )
+        )
+
+        i += 2
+
+    return blocks
+
+
+# ------------------------------------------------------------
+# 7.4. General action block grouping
+# ------------------------------------------------------------
+
+def group_blocks(
+    actions: List[PlanAction]
+) -> List[ActionBlock]:
+
+    # Original S2 format
+
+    if any(
+        a.name in S2_ACTIONS
+        for a in actions
+    ):
+
+        return [group_s2(actions)]
+
+    # RESTORE - Stochastic V1 format
+
+    has_load = any(
+        a.is_tool_load for a in actions
+    )
+
+    if any(
+
+        RESTORE_PICK_RE.fullmatch(a.name)
+
+        and len(a.params) == 2
+
+        and (
+            a.params[1] in MODES
+            or not has_load
+        )
+
+        for a in actions
+
+    ):
+
+        return group_restore_blocks(actions)
+
+    # Previous P3 grouping mechanism
+
+    blocks = []
+
+    camera = None
+
+    recovery = None
+
+    stream = iter(actions)
+
+    for action in stream:
+
+        # Camera acquisition
+
+        if action.is_camera:
+
+            camera = action
+
+        # Standalone inspection
+
+        elif action.is_control:
+
+            blocks.append(
+                ActionBlock(
+                    camera=None,
+                    tool_load=None,
+                    body=[action],
+                    tool_unload=None
+                )
+            )
+
+        # Deterministic recovery
+
+        elif action.is_recovery:
+
+            recovery = action
+
+        # Tool loading block
+
+        elif action.is_tool_load:
+
+            body = [recovery] if recovery else []
+
+            recovery = None
+
+            for candidate in stream:
+
+                if candidate.is_tool_unload:
+
+                    blocks.append(
+                        ActionBlock(
+                            camera=camera,
+                            tool_load=action,
+                            body=body,
+                            tool_unload=candidate
+                        )
+                    )
+
+                    camera = None
+
+                    break
+
+                if candidate.is_camera:
+
+                    camera = candidate
+
+                elif not candidate.is_wait:
+
+                    body.append(candidate)
+
             else:
-                # Ignorer les lignes qui ne correspondent pas au motif
-                pass
-    return actions, tool_to_op
 
-def filter_actions(actions_dict):
-    """
-    Filtre les actions 'move_to' lorsque la localisation de départ et d'arrivée est la même.
+                raise ValueError(
+                    f"Missing tool_unload after "
+                    f"{action.name}"
+                )
 
-    :param actions_dict: Dictionnaire des actions du plan initial.
-    :return: Dictionnaire des actions filtrées.
-    """
-    filtered_actions = collections.OrderedDict()
-    for key, action in actions_dict.items():
-        if action['action'] == 'move_to':
-            if action['from'] == action['to']:
-                rospy.logdebug("Action 'move_to' ignorée car les localisations sont identiques: '{}' -> '{}'".format(
-                    action['from'], action['to']))
-                continue  # Ignorer cette action
-        filtered_actions[key] = action
-    return filtered_actions
+    if recovery or not blocks:
 
-def get_base_op_key(op_key):
-    return op_key.split('_')[0]  # Retourne 'OP22' pour 'OP22_CO'
+        raise ValueError(
+            "Incomplete plan or unsupported operation."
+        )
 
-def create_behavior_tree_file(actions_dict, tool_to_op, output_file):
-    # Collecter toutes les opérations uniques pour éviter les redéfinitions
-    unique_operations = set(tool_to_op.values())
-    used_predicates = set()
+    return blocks
 
-    # Mapping des localisations aux coordonnées (Mise à jour avec les coordonnées correctes)
-    location_coordinates = {
-        'loc_base': {'x': 0.147, 'y': -10.87, 'orientation_z': 0.99, 'orientation_w': 0.011},
-        'loc_workstation': {'x': 0.325, 'y': -8.8, 'orientation_z': 0.99, 'orientation_w': 0.011},
-        # Ajoutez d'autres localisations avec leurs coordonnées si nécessaire
-    }
 
-    # Mise à jour de ALL_PREDICATE_PARAMETER_ORDER avec les prédicats pick_opXX_done et place_opXX_done
-    for op_key in unique_operations:
-        predicate_pick_done = "pick_{}_done".format(op_key.lower())
-        predicate_place_done = "place_{}_done".format(op_key.lower())
-        ALL_PREDICATE_PARAMETER_ORDER[predicate_pick_done] = []
-        ALL_PREDICATE_PARAMETER_ORDER[predicate_place_done] = []
+# ============================================================
+# 8. XML helper functions
+# ============================================================
 
-    # Mise à jour de ALL_PREDICATE_PARAMETER_ORDER avec les prédicats move_to_<destination>_done
-    for op_name, details in actions_dict.items():
-        action_type = details["action"]
-        if action_type == "move_to":
-            destination = details['to']
-            predicate_name_done = "move_to_{}_done".format(destination)
-            ALL_PREDICATE_PARAMETER_ORDER[predicate_name_done] = []
-            used_predicates.add("at")
-            used_predicates.add(predicate_name_done)
-        elif action_type in ["pick", "place"]:
-            tool = details["tool"]
-            op_key = details["op_key"]
-            if op_key:
-                if action_type == "pick":
-                    used_predicates.add("holding")
-                    used_predicates.add("tool_at")
-                    predicate_pick_done = "pick_{}_done".format(op_key.lower())
-                    used_predicates.add(predicate_pick_done)
-                elif action_type == "place":
-                    used_predicates.add("tool_at")
-                    used_predicates.add("holding")
-                    predicate_place_done = "place_{}_done".format(op_key.lower())
-                    used_predicates.add(predicate_place_done)
+def indent(level: int) -> str:
+
+    return "  " * level
+
+
+def xml_script(
+    name: str,
+    level: int,
+    condition: bool = False
+) -> List[str]:
+
+    tag = (
+        "ScriptCondition"
+        if condition
+        else "Script"
+    )
+
+    return [
+        f'{indent(level)}'
+        f'<{tag} name="{name}" code="{name}"/>'
+    ]
+
+
+def xml_updatekb_action(
+    action_name: str,
+    level: int
+) -> List[str]:
+
+    pad = indent(level)
+
+    return [
+
+        pad + "<UpdateKB>",
+
+        *xml_script(action_name, level + 1),
+
+        pad + "</UpdateKB>"
+
+    ]
+
+
+def object_id_from_pick_or_place(
+    action_name: str
+) -> str:
+
+    for prefix in PICK_PREFIXES + PLACE_PREFIXES:
+
+        if action_name.startswith(prefix):
+
+            return action_name[len(prefix):]
+
+    return action_name
+
+
+def wrap_block(name, level, body):
+
+    pad = indent(level)
+
+    return [
+
+        f'{pad}<Fallback name="{name}">',
+
+        *xml_script(
+            name + "_done",
+            level + 1,
+            True
+        ),
+
+        f'{pad}  <Sequence name="do_{name}">',
+
+        *body,
+
+        pad + "  </Sequence>",
+
+        pad + "</Fallback>"
+
+    ]
+
+
+def tool_start(block, level):
+
+    lines = []
+
+    for action in (
+        block.camera,
+        block.tool_load
+    ):
+
+        if action:
+
+            lines += xml_updatekb_action(
+                action.name,
+                level + 2
+            )
+
+    return lines
+
+
+# ============================================================
+# 9. Standalone inspection template
+# ============================================================
+
+def emit_control_block(
+    block: ActionBlock,
+    level: int
+) -> List[str]:
+
+    name = next(
+        a.instance_name
+        for a in block.body
+        if a.is_control
+    )
+
+    return wrap_block(
+        name,
+        level,
+        xml_updatekb_action(name, level + 2)
+    )
+
+
+# ============================================================
+# 10. Simple operation template
+# ============================================================
+
+def emit_simple_block(
+    block: ActionBlock,
+    level: int
+) -> List[str]:
+
+    name = block.operation.name
+
+    body = tool_start(block, level)
+
+    body += xml_updatekb_action(
+        name,
+        level + 2
+    )
+
+    body += xml_updatekb_action(
+        block.tool_unload.name,
+        level + 2
+    )
+
+    return wrap_block(
+        name,
+        level,
+        body
+    )
+
+
+# ============================================================
+# 11. Monitored Pick/Place template
+# ============================================================
+
+def emit_pick_place_block(
+    block: ActionBlock,
+    level: int
+) -> List[str]:
+
+    pick = block.pick_action.name
+
+    place = block.place_action.name
+
+    object_id = object_id_from_pick_or_place(
+        place
+    )
+
+    held = f"object_held_{object_id}"
+
+    pad = indent(level + 2)
+
+    body = tool_start(block, level)
+
+    body += [
+
+        f'{pad}<ReactiveSequence '
+        f'name="{place}_monitored">',
+
+        f'{pad}  <Fallback '
+        f'name="verify_{pick}">',
+
+        *xml_script(
+            held,
+            level + 4,
+            True
+        ),
+
+        *xml_updatekb_action(
+            pick,
+            level + 4
+        ),
+
+        pad + "  </Fallback>",
+
+        *xml_updatekb_action(
+            place,
+            level + 3
+        ),
+
+        pad + "</ReactiveSequence>"
+
+    ]
+
+    body += xml_updatekb_action(
+        block.tool_unload.name,
+        level + 2
+    )
+
+    return wrap_block(
+        place,
+        level,
+        body
+    )
+
+
+# ============================================================
+# 12. Deterministic recovery template
+# ============================================================
+
+def emit_recovery_block(
+    block: ActionBlock,
+    level: int
+) -> List[str]:
+
+    name = next(
+        a.instance_name
+        for a in block.body
+        if a.is_recovery
+    )
+
+    body = xml_updatekb_action(
+        name,
+        level + 2
+    )
+
+    body += tool_start(block, level)
+
+    for action in block.body:
+
+        if not action.is_recovery:
+
+            body += xml_updatekb_action(
+                action.name,
+                level + 2
+            )
+
+    body += xml_updatekb_action(
+        block.tool_unload.name,
+        level + 2
+    )
+
+    return wrap_block(
+        name,
+        level,
+        body
+    )
+
+
+# ============================================================
+# 13. S2 automatic Behavior Tree assembly
+# ============================================================
+
+node = ET.SubElement
+
+
+# ------------------------------------------------------------
+# 13.1. QueryAction generation
+# ------------------------------------------------------------
+
+def add_query(
+    parent,
+    binding,
+    part,
+    failure,
+    step
+):
+
+    context = json.dumps(
+
+        {
+            "domains": ["Pick"],
+            "operation": binding.pick,
+            "code": failure,
+            "recovery_step": step,
+        },
+
+        separators=(",", ":")
+    )
+
+    return node(
+        parent,
+        "QueryAction",
+
+        name=f"{part.title()}_Recovery_R{step}",
+
+        selector="QTable",
+
+        restart_checkpoint=CHECKPOINT,
+
+        remaining_restarts=RESTARTS,
+
+        context=f"json({context})"
+    )
+
+
+# ------------------------------------------------------------
+# 13.2. UpdateKBDecorator generation
+# ------------------------------------------------------------
+
+def add_kb_update(
+    parent,
+    action,
+    robot,
+    success=None,
+    **attrs
+):
+
+    # Preserve the previous event names for original S2 plans.
+    # Preserve exact PDDL identifiers for RESTORE operations.
+
+    if action.name in S2_ACTIONS:
+
+        operation = action.name.title()
+
+    else:
+
+        operation = action.name
+
+    machine = action.params[0]
+
+    return node(
+        parent,
+        "UpdateKBDecorator",
+
+        predicate_on_success=(
+            success
+            or f"{operation}_done {machine}"
+        ),
+
+        predicate_on_failure=(
+            f"{operation}_failed {machine}"
+        ),
+
+        robot=robot,
+
+        **attrs
+    )
+
+
+# ------------------------------------------------------------
+# 13.3. Place operation
+# ------------------------------------------------------------
+
+def add_s2_place(
+    parent,
+    place,
+    binding,
+    tool_key,
+    initial_tool
+):
+
+    update = add_kb_update(
+        parent,
+        place,
+        binding.robot
+    )
+
+    # Select the placement routine according to the
+    # currently mounted tool.
+
+    switch = node(
+        update,
+        "Switch2",
+
+        variable="{" + tool_key + "}",
+
+        case_1=initial_tool,
+
+        case_2=binding.alternate_tool
+    )
+
+    for routine in (
+        binding.place,
+        binding.alternate_place
+    ):
+
+        node(
+            switch,
+            "PlaceLittleAction",
+
+            robot=binding.robot,
+
+            routine=routine
+        )
+
+    node(
+        switch,
+        "AlwaysFailure"
+    )
+
+
+# ------------------------------------------------------------
+# 13.4. Original S2 Pick template
+# ------------------------------------------------------------
+
+def add_s2_pick(
+    parent,
+    pick,
+    binding,
+    max_attempts
+):
+
+    fallback = node(
+        parent,
+        "Fallback",
+
+        name="Nominal pick or Query recovery"
+    )
+
+    update = add_kb_update(
+        fallback,
+        pick,
+        binding.robot
+    )
+
+    node(
+        update,
+        "PickLittleAction",
+
+        robot=binding.robot,
+
+        target="{current}",
+
+        routine=binding.pick
+    )
+
+    for step in range(1, max_attempts + 1):
+
+        add_query(
+            fallback,
+            binding,
+            pick.params[1],
+            update.get("predicate_on_failure"),
+            step
+        )
+
+
+# ------------------------------------------------------------
+# 13.5. RESTORE - Automatic stochastic recovery generation
+# ------------------------------------------------------------
+
+def add_restore_pick(
+    task,
+    block,
+    binding,
+    part,
+    attempts
+):
+
+    pick = block.pick_action
+
+    robot = binding.robot
+
+    # ========================================================
+    # CASE 1 - Nominal execution
+    # ========================================================
+
+    if block.mode == "nominal":
+
+        update_pick = add_kb_update(
+            task,
+            pick,
+            robot
+        )
+
+        node(
+            update_pick,
+            "PickLittleAction",
+
+            name=pick.name,
+
+            robot=robot,
+
+            target="{current}",
+
+            routine=binding.pick
+        )
+
+        return
+
+    # ========================================================
+    # CASE 2 - Stochastic recovery execution
+    # ========================================================
+
+    if block.mode != "stochastic_recovery":
+
+        raise ValueError(
+            f"Unsupported execution mode: {block.mode}"
+        )
+
+    # Initialize recovery variables for the current
+    # detected object.
+
+    node(
+        task,
+        "Script",
+
+        code=(
+            "s2_nominal := false; "
+            "s2_r1 := false; "
+            "s2_r2 := false; "
+            "nominal_operation_recovered := false; "
+            "@restart_request := ''"
+        )
+    )
+
+    # Restart the decision for the same detected object.
+    # Placement remains outside the restart checkpoint.
+
+    restart = node(
+        task,
+        "RestartOnRequest",
+
+        checkpoint=CHECKPOINT,
+
+        max_restarts="1",
+
+        remaining_restarts=RESTARTS
+    )
+
+    # Main Pick Fallback
+
+    fallback = node(
+        restart,
+        "Fallback",
+
+        name=pick.name + "_or_recovery"
+    )
+
+    # --------------------------------------------------------
+    # Branch 1 - Nominal Pick
+    # --------------------------------------------------------
+
+    update_pick = add_kb_update(
+        fallback,
+        pick,
+        robot
+    )
+
+    # A recovery plan starts with Query.
+    # A rollback can subsequently request a nominal retry.
+
+    if block.mode == "stochastic_recovery":
+
+        update_pick.set(
+            "_failureIf",
+            "@s2_restarts_remaining > 0"
+        )
+
+    node(
+        update_pick,
+        "PickLittleAction",
+
+        name=pick.name,
+
+        robot=robot,
+
+        target="{current}",
+
+        routine=binding.pick,
+
+        _onSuccess="s2_nominal = true"
+    )
+
+    # --------------------------------------------------------
+    # Branches 2 and 3 - Stochastic QueryAction nodes
+    # --------------------------------------------------------
+
+    for step in range(1, attempts + 1):
+
+        query = add_query(
+            fallback,
+            binding,
+            part,
+            "Pick_Little_failed " + pick.params[0],
+            step
+        )
+
+        # Do not execute an already consumed recovery step
+        # after a rollback restart.
+
+        query.set(
+            "_failureIf",
+            f"s2_r{step} || @restart_request != ''"
+        )
+
+        query.set(
+            "_post",
+            f"s2_r{step} = true"
+        )
+
+        query.set(
+            "_onFailure",
+            "nominal_operation_recovered = false"
+        )
+
+    # --------------------------------------------------------
+    # Record successful recovery
+    # --------------------------------------------------------
+
+    recovered = add_kb_update(
+        task,
+        pick,
+        robot,
+
+        success=(
+            f"recovery_{part}_done {pick.name}"
+        ),
+
+        _skipIf="!s2_r1"
+    )
+
+    node(
+        recovered,
+        "ScriptCondition",
+
+        code=(
+            "(s2_nominal || nominal_operation_recovered) "
+            "&& @restart_request == ''"
+        )
+    )
+
+    # --------------------------------------------------------
+    # Validate the recovered operation
+    # --------------------------------------------------------
+
+    done = add_kb_update(
+        task,
+        pick,
+        robot,
+
+        _skipIf="s2_nominal"
+    )
+
+    node(
+        done,
+        "ScriptCondition",
+
+        code=(
+            "nominal_operation_recovered == true "
+            "&& @restart_request == ''"
+        )
+    )
+
+
+# ------------------------------------------------------------
+# 13.6. XML formatting
+# ------------------------------------------------------------
+
+def render_tree(root):
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>'
+    ]
+
+    def emit(element, depth):
+
+        pad = "    " * depth
+
+        attrs = "".join(
+            f" {key}={quoteattr(value)}"
+            for key, value in element.attrib.items()
+        )
+
+        if not len(element):
+
+            lines.append(
+                f"{pad}<{element.tag}{attrs}/>"
+            )
+
+            return
+
+        lines.append(
+            f"{pad}<{element.tag}{attrs}>"
+        )
+
+        for child in element:
+
+            emit(
+                child,
+                depth + 1
+            )
+
+        lines.append(
+            f"{pad}</{element.tag}>"
+        )
+
+    emit(root, 0)
+
+    return "\n".join(lines) + "\n"
+
+
+# ------------------------------------------------------------
+# 13.7. Complete S2 Behavior Tree assembly
+# ------------------------------------------------------------
+
+def generate_s2_xml(
+    block,
+    max_attempts
+):
+
+    if isinstance(block, ActionBlock):
+
+        blocks = [block]
+
+    else:
+
+        blocks = block
+
+    # ========================================================
+    # RESTORE - Stochastic V1
+    # Automatic generation of the Phase 3 experimental BT
+    # ========================================================
+
+    phase3 = (
+        len(blocks) == 1
+        and blocks[0].mode == "stochastic_recovery"
+    )
+
+    if phase3:
+
+        from dataclasses import replace
+
+        source = blocks[0]
+
+        machine, part, tool = binding_key(
+            source.pick_action
+        )
+
+        # Adapt the PDDL actions to the original S2 template.
+
+        pick = replace(
+            source.pick_action,
+
+            name="pick_little",
+
+            params=[
+                machine,
+                part,
+                tool
+            ]
+        )
+
+        place = replace(
+            source.place_action,
+
+            name="place_little",
+
+            params=[
+                machine,
+                part
+            ]
+        )
+
+        # Preserve the original POPF block.
+        # Use a local copy for the experimental BT template.
+
+        blocks = [
+            replace(
+                source,
+                body=[pick, place],
+                mode=None
+            )
+        ]
+
+    first = blocks[0]
+
+    legacy = first.mode is None
+
+    resume = (
+        first.mode == "stochastic_recovery"
+    )
+
+    # Behavior Tree identification
+
+    if legacy:
+
+        tree_id = S2_TREE_ID
+
+    elif resume:
+
+        tree_id = "RESTORE_S2_Resume"
+
+    else:
+
+        tree_id = "RESTORE_S2_QTable"
+
+    # XML root
+
+    root = ET.Element(
+        "root",
+
+        BTCPP_format="4",
+
+        main_tree_to_execute=tree_id
+    )
+
+    tree = node(
+        root,
+        "BehaviorTree",
+
+        ID=tree_id
+    )
+
+    sequence = node(
+        tree,
+        "Sequence"
+    )
+
+    # Retrieve robot configuration
+
+    key = binding_key(
+        first.pick_action
+    )
+
+    robot = PICK_BINDINGS[key].robot
+
+    tool_key = robot + "_loaded_tool"
+
+    # --------------------------------------------------------
+    # Robot connection and initial tool configuration
+    # --------------------------------------------------------
+
+    if not resume:
+
+        node(
+            sequence,
+            "RobotConnectAction",
+
+            robot=robot,
+
+            module="Zivid_position",
+
+            task="T_ROB1"
+        )
+
+        node(
+            sequence,
+            "SetBlackboard",
+
+            output_key=tool_key,
+
+            value=key[2]
+        )
+
+    # --------------------------------------------------------
+    # Assemble operation blocks in their planned order
+    # --------------------------------------------------------
+
+    for current_block in blocks:
+
+        key = binding_key(
+            current_block.pick_action
+        )
+
+        _, part, tool = key
+
+        binding = PICK_BINDINGS[key]
+
+        if binding.robot != robot:
+
+            raise ValueError(
+                "Different robots in one S2 sequence."
+            )
+
+        cycle = sequence
+
+        # Preserve the initial S2 template.
+
+        if legacy:
+
+            restart = node(
+                sequence,
+                "RestartOnRequest",
+
+                checkpoint=CHECKPOINT,
+
+                max_restarts="1",
+
+                remaining_restarts=RESTARTS
+            )
+
+            cycle = node(
+                restart,
+                "Sequence",
+
+                name=(
+                    "Scan, pick and place "
+                    + part.replace("_", " ")
+                )
+            )
+
+        # ----------------------------------------------------
+        # Camera acquisition
+        # ----------------------------------------------------
+
+        if current_block.camera or phase3:
+
+            if legacy:
+
+                parent = cycle
+
             else:
-                rospy.logwarn("Aucun mapping trouvé pour l'outil '{}'".format(tool))
-        elif action_type == "wait":
-            used_predicates.add("wait_done")
 
-    with open(output_file, "w") as file:
-        # Écriture de l'en-tête du fichier BT
-        file.write("#!/usr/bin/env python\n")
-        file.write("# -*- coding: utf-8 -*-\n\n")
-        file.write("import rospy\n")
-        file.write("import py_trees\n")
-        file.write("import py_trees_ros\n\n")
-        file.write("from PreGraspArmRightAction import PreGraspArmRightAction\n")
-        file.write("from moveitArucoBT import moveitAruco\n")
-        file.write("from RotateBeforeGraspBT import RotateBeforeGrasp\n")
-        file.write("from ArmRightHomeBT import ArmRightHome\n")
-        file.write("from ObserveTableAction import ObserveTableAction  # Votre classe pour bouger la tête\n")
-        file.write("from CheckArucoDetected import CheckArucoDetected\n")
-        file.write("from CloseGripperRightBT import CloseGripperRight\n")
-        file.write("from OpenGripperRightBT import OpenGripperRight\n")
-        file.write("from MoveBaseGoalAction import MoveBaseGoalAction\n")
-        file.write("from FinalGraspBT import FinalGrasp\n")
-        file.write("from WaitAction import WaitAction  # Votre classe pour l'action wait\n")
-        file.write("from LookForwardAndRaise import LookForwardAndRaise\n")  # Ajout de l'import
-        file.write("from rosplan_knowledge_msgs.srv import KnowledgeUpdateService, KnowledgeUpdateServiceRequest\n")
-        file.write("from rosplan_knowledge_msgs.msg import KnowledgeItem\n")
-        file.write("from diagnostic_msgs.msg import KeyValue\n")
-        file.write("from std_srvs.srv import Empty\n\n")
+                parent = add_kb_update(
+                    cycle,
+                    current_block.camera,
+                    robot
+                )
 
-        # Définition de PREDICATE_PARAMETER_ORDER avec uniquement les prédicats utilisés
-        file.write("# ===========================\n")
-        file.write("# Définition de l'ordre des paramètres pour chaque prédicat utilisé\n")
-        file.write("# ===========================\n\n")
-        file.write("PREDICATE_PARAMETER_ORDER = {\n")
-        for predicate in used_predicates:
-            if predicate in ALL_PREDICATE_PARAMETER_ORDER:
-                params = ALL_PREDICATE_PARAMETER_ORDER[predicate]
-                file.write("    \"{0}\": {1},\n".format(predicate, params))
-            else:
-                rospy.logdebug("Prédicat '{}' non défini dans ALL_PREDICATE_PARAMETER_ORDER. Ignoré.".format(predicate))
-        file.write("}\n\n")
+            node(
+                parent,
+                "CameraAction",
 
-        # ==================================
-        # Fonction de mise à jour de la KB
-        # ==================================
-        file.write("# ===========================\n")
-        file.write("# Fonction de mise à jour de la KB\n")
-        file.write("# ===========================\n\n")
-        file.write("def update_kb(predicate_name, parameters, add=True):\n")
-        file.write("    rospy.logdebug(\"Mise à jour KB - Prédicat: '{}' | Params: {} | Ajout: {}\".format(predicate_name, parameters, add))\n")
-        file.write("    service_name = '/rosplan_knowledge_base/update'\n")
-        file.write("    try:\n")
-        file.write("        rospy.wait_for_service(service_name, timeout=5)\n")
-        file.write("        update_kb_client = rospy.ServiceProxy(service_name, KnowledgeUpdateService)\n")
-        file.write("        request = KnowledgeUpdateServiceRequest()\n")
-        file.write("        knowledge = KnowledgeItem()\n")
-        file.write("        knowledge.knowledge_type = KnowledgeItem.FACT\n")
-        file.write("        knowledge.attribute_name = predicate_name.strip()\n")
-        file.write("        knowledge.is_negative = False\n")
-        file.write("        if parameters:\n")
-        file.write("            parameter_order = PREDICATE_PARAMETER_ORDER.get(predicate_name.strip())\n")
-        file.write("            if parameter_order:\n")
-        file.write("                missing_params = [p for p in parameter_order if p not in parameters]\n")
-        file.write("                if missing_params:\n")
-        file.write("                    rospy.logerr(\"Paramètres manquants pour le prédicat '{}': {}\".format(predicate_name, missing_params))\n")
-        file.write("                    return\n")
-        file.write("                knowledge.values = [KeyValue(key=k, value=parameters[k]) for k in parameter_order]\n")
-        file.write("            else:\n")
-        file.write("                rospy.logdebug(\"Ordre des paramètres non défini pour le prédicat '{}'. Utilisation de l'ordre par défaut.\".format(predicate_name))\n")
-        file.write("                knowledge.values = [KeyValue(key=k, value=v) for k, v in parameters.items()]\n")
-        file.write("        else:\n")
-        file.write("            knowledge.values = []\n")
-        file.write("        request.knowledge = knowledge\n")
-        file.write("        request.update_type = KnowledgeUpdateServiceRequest.ADD_KNOWLEDGE if add else KnowledgeUpdateServiceRequest.REMOVE_KNOWLEDGE\n")
-        file.write("        rospy.logdebug(\"Envoi de la requête à la KB: {}\".format(request))\n")
-        file.write("        response = update_kb_client(request)\n")
-        file.write("        if response.success:\n")
-        file.write("            rospy.logdebug('KB mise à jour : {} avec {}'.format(predicate_name, parameters))\n")
-        file.write("        else:\n")
-        file.write("            rospy.logerr('Échec de la mise à jour de la KB pour le prédicat {}'.format(predicate_name))\n")
-        file.write("    except rospy.ServiceException as e:\n")
-        file.write("        rospy.logerr('Erreur lors de l\\'appel au service : {}'.format(e))\n")
-        file.write("    except rospy.ROSException:\n")
-        file.write("        rospy.logerr('Timeout lors de l\\'attente du service {}'.format(service_name))\n\n")
+                code="",
 
-        # ==================================
-        # Décorateur KBUpdateDecorator
-        # ==================================
-        file.write("# ==================================\n")
-        file.write("# Décorateur KBUpdateDecorator\n")
-        file.write("# ==================================\n\n")
-        file.write("class KBUpdateDecorator(py_trees.decorators.Decorator):\n")
-        file.write("    def __init__(self, name, on_success_predicates=[], on_failure_remove_predicates=[], on_success_remove_predicates=[], on_failure_predicates=[], child=None):\n")
-        file.write("        super(KBUpdateDecorator, self).__init__(name=name, child=child)\n")
-        file.write("        self.on_success_predicates = on_success_predicates\n")
-        file.write("        self.on_failure_remove_predicates = on_failure_remove_predicates\n")
-        file.write("        self.on_success_remove_predicates = on_success_remove_predicates\n")
-        file.write("        self.on_failure_predicates = on_failure_predicates\n")
-        file.write("\n")
-        file.write("    def update(self):\n")
-        file.write("        child_status = self.decorated.status\n")
-        file.write("\n")
-        file.write("        if child_status == py_trees.common.Status.SUCCESS:\n")
-        file.write("            rospy.logdebug(\"[KBUpdateDecorator] '{}' succeeded. Updating KB...\".format(self.name))\n")
-        file.write("            for predicate_name, parameters in self.on_success_predicates:\n")
-        file.write("                update_kb(predicate_name, parameters, add=True)\n")
-        file.write("            for predicate_name, parameters in self.on_success_remove_predicates:\n")
-        file.write("                update_kb(predicate_name, parameters, add=False)\n")
-        file.write("            return py_trees.common.Status.SUCCESS\n")
-        file.write("\n")
-        file.write("        elif child_status == py_trees.common.Status.FAILURE:\n")
-        file.write("            rospy.logdebug(\"[KBUpdateDecorator] '{}' failed. Updating KB...\".format(self.name))\n")
-        file.write("            for predicate_name, parameters in self.on_failure_remove_predicates:\n")
-        file.write("                update_kb(predicate_name, parameters, add=False)\n")
-        file.write("            for predicate_name, parameters in self.on_failure_predicates:\n")
-        file.write("                update_kb(predicate_name, parameters, add=True)\n")
-        file.write("            return py_trees.common.Status.FAILURE\n")
-        file.write("\n")
-        file.write("        else:\n")
-        file.write("            return child_status\n\n")
+                routine="camera_scan",
 
-        # ==================================
-        # Création du Behavior Tree avec Décorateurs
-        # ==================================
-        file.write("# ==================================\n")
-        file.write("# Création du Behavior Tree avec Décorateurs\n")
-        file.write("# ==================================\n\n")
-        file.write("def create_behavior_tree():\n")
-        file.write("    # Séquence principale (racine)\n")
-        file.write("    root = py_trees.composites.Sequence(\"RootSequence\")\n\n")
+                detected_objects=DETECTIONS
+            )
 
-        # Mapping des marker IDs aux noms de topics
-        file.write("    # Mapping des marker IDs aux noms de topics\n")
-        file.write("    marker_id_to_topic = {\n")
-        marker_id_to_topic = {
-            581: "/aruco_single_581/pose",
-            582: "/aruco_single_582/pose",
-            583: "/aruco_single_583/pose",
-            584: "/aruco_single_584/pose",
-            585: "/arucotableau1/pose",
-            586: "/arucotableau2/pose",
-            587: "/arucotableau3/pose",
-            588: "/arucotableau4/pose",
-            589: "/arucotableau5/pose",
-            590: "/arucotableau6/pose",
-            591: "/arucotableau7/pose",
-            592: "/arucotableau8/pose",
-            578: "/aruco_single_578/pose",
-            579: "/aruco_single_579/pose",
-            # Ajoutez d'autres mappings si nécessaire
-        }
-        for marker_id, topic_name in marker_id_to_topic.items():
-            file.write("        {}: \"{}\",\n".format(marker_id, topic_name))
-        file.write("    }\n\n")
+            # Load detected objects into the blackboard.
 
-        # Définir toutes les variables marker_id_pick_OPXX et marker_id_place_OPXX une seule fois
-        for op_key in unique_operations:
-            base_op_key = get_base_op_key(op_key)
-            if base_op_key in knowledge_base:
-                pick_marker_id = knowledge_base.get(base_op_key, {}).get('pick_aruco_frame', 0)
-                place_marker_id = knowledge_base.get(base_op_key, {}).get('place_aruco_frame', 0)
-            else:
-                rospy.logwarn("L'opération '{}' n'est pas dans knowledge_base. Utilisation des valeurs par défaut pour les marker IDs.".format(op_key))
-                pick_marker_id = 0  # Valeur par défaut
-                place_marker_id = 0
-            file.write("    marker_id_pick_{0} = {1}\n".format(op_key, pick_marker_id))
-            file.write("    marker_id_place_{0} = {1}\n".format(op_key, place_marker_id))
-        file.write("\n")
+            label = part.replace("_", " ").title()
 
-        # Initialiser la liste des décorateurs ici
-        file.write("    # Initialiser la liste des décorateurs\n")
-        file.write("    decorators = []\n\n")
+            node(
+                cycle,
+                "LoadDetectedObjectsAction",
 
-        # Nous allons également garder une liste des noms de décorateurs pour l'ajout à la racine
-        decorator_names = []
+                name=f"Load {label} Detections",
 
-        # Définir toutes les séquences et décorateurs à l'intérieur de la fonction
-        for op_name, details in actions_dict.items():
-            action_type = details["action"]  # "pick", "place", "move_to", "wait"
+                path=DETECTIONS
+            )
 
-            if action_type == "move_to":
-                # Génération des séquences de mouvement
-                file.write("    # Séquence de mouvement pour {0}\n".format(op_name))
-                move_sequence_name = "MoveSequence_{0}".format(op_name)
-                file.write("    {0} = py_trees.composites.Sequence(\"{0}\")\n".format(move_sequence_name))
-                coordinates = location_coordinates.get(details['to'])
-                if coordinates:
-                    file.write("    move_base_goal = MoveBaseGoalAction(\"Move to {0}\", x={1}, y={2}, orientation_z={3}, orientation_w={4})\n".format(
-                        details['to'], coordinates['x'], coordinates['y'], coordinates['orientation_z'], coordinates['orientation_w']))
-                else:
-                    rospy.logerr("Coordonnées non définies pour la localisation '{}'".format(details['to']))
-                    continue
-                file.write("    {0}.add_child(move_base_goal)\n\n".format(move_sequence_name))
+            if not legacy:
 
-                # Générer le prédicat dynamique pour move_to
-                predicate_name_done = "move_to_{}_done".format(details['to'])
+                node(
+                    cycle,
+                    "Script",
 
-                # Générer le décorateur pour move_to
-                move_decorator_name = "MoveDecorator_{0}".format(op_name)
-                file.write("    {0} = KBUpdateDecorator(\n".format(move_decorator_name))
-                file.write("        name=\"{0}\",\n".format(move_decorator_name))
-                file.write("        on_success_predicates=[('at', {{'a': '{0}', 'l': '{1}'}}), ('{2}', {{}})],\n".format(details['agent'], details['to'], predicate_name_done))
-                file.write("        on_success_remove_predicates=[('at', {{'a': '{0}', 'l': '{1}'}})],\n".format(details['agent'], details['from']))
-                file.write("        child={0}\n".format(move_sequence_name))
-                file.write("    )\n\n")
-                file.write("    decorators.append({0})\n\n".format(move_decorator_name))
-                decorator_names.append(move_decorator_name)
+                    code="s2_processed := false"
+                )
 
-            elif action_type == "wait":
-                # Générer la séquence de wait
-                file.write("    # Séquence de wait pour {0}\n".format(op_name))
-                wait_sequence_name = "WaitSequence_{0}".format(op_name)
-                file.write("    {0} = py_trees.composites.Sequence(\"{0}\")\n".format(wait_sequence_name))
-                duration = details.get("duration", 10.0)  # Durée par défaut de 10.0 secondes
-                file.write("    wait_action = WaitAction(\"WaitAction_{0}\", duration={1})\n".format(op_name, duration))
-                file.write("    {0}.add_child(wait_action)\n\n".format(wait_sequence_name))
+            # Iterate over detected objects.
 
-                # Générer le décorateur pour wait
-                wait_decorator_name = "WaitDecorator_{0}".format(op_name)
-                file.write("    {0} = KBUpdateDecorator(\n".format(wait_decorator_name))
-                file.write("        name=\"{0}\",\n".format(wait_decorator_name))
-                file.write("        on_success_predicates=[('wait_done', {{'a': '{0}'}})],\n".format(details["agent"]))
-                file.write("        child={0}\n".format(wait_sequence_name))
-                file.write("    )\n\n")
-                file.write("    decorators.append({0})\n\n".format(wait_decorator_name))
-                decorator_names.append(wait_decorator_name)
+            objects = node(
+                cycle,
+                "ForeachDetectedObjectDecorator",
 
-            elif action_type in ["pick", "place"]:
-                tool = details["tool"]
-                op_key = details["op_key"]
-                base_op_key = get_base_op_key(op_key)
-                if not op_key:
-                    rospy.logwarn("Aucun mapping trouvé pour l'outil '{}'".format(tool))
-                    continue
+                list=(
+                    "{detected_objects."
+                    + part
+                    + "}"
+                ),
 
-                if action_type == "pick":
-                    marker_id_var = "marker_id_pick_{0}".format(op_key)
-                    predicate_name_done = "pick_{0}_done".format(op_key.lower())
-                    predicate_name = "holding"
-                    predicate_params = {"a": details["agent"], "t": details["tool"]}
-                    predicate_remove = ("tool_at", {"t": details["tool"], "l": details["location"]})
-                    # Déterminer la localisation opposée
-                    original_location = details["location"]
-                    opposite_loc = opposite_location.get(original_location, None)
-                    if opposite_loc is None:
-                        rospy.logerr("Localisation opposée non définie pour '{}'".format(original_location))
-                        opposite_loc = "loc_base"  # Valeur par défaut
-                else:  # place
-                    marker_id_var = "marker_id_place_{0}".format(op_key)
-                    predicate_name_done = "place_{0}_done".format(op_key.lower())
-                    predicate_name = "tool_at"
-                    # Pour l'action place, la localisation est celle spécifiée dans l'action
-                    # Si la localisation n'est pas spécifiée, on utilise 'loc_workstation' par défaut
-                    location = details.get("location", "loc_workstation")
-                    predicate_params = {"t": details["tool"], "l": location}
-                    predicate_remove = ("holding", {"a": details["agent"], "t": details["tool"]})
-                    # Déterminer la localisation opposée
-                    original_location = location
-                    opposite_loc = opposite_location.get(original_location, None)
-                    if opposite_loc is None:
-                        rospy.logerr("Localisation opposée non définie pour '{}'".format(original_location))
-                        opposite_loc = "loc_base"  # Valeur par défaut
+                current="{current}"
+            )
 
-                if action_type == "pick":
-                    # Récupérer le marker_id et le topic_name pour le marqueur à détecter
-                    marker_id = knowledge_base.get(base_op_key, {}).get('pick_aruco_frame', 0)
-                    topic_name = marker_id_to_topic.get(marker_id, "/aruco_single_1/pose")  # Valeur par défaut
+            task = node(
+                objects,
+                "Sequence"
+            )
 
-                    # Générer la séquence de pick
-                    file.write("    # Séquence de pick pour {0}\n".format(op_name))
-                    pick_sequence_name = "PickSequence_{0}".format(op_name)
-                    file.write("    {0} = py_trees.composites.Sequence(\"{0}\")\n".format(pick_sequence_name))
-                    file.write("    detection_selector = py_trees.composites.Selector(\"DetectionSelector_{0}\")\n".format(op_name))
-                    file.write("    check_aruco = CheckArucoDetected(name=\"CheckAruco_{0}\", topic_name=\"{1}\", timeout=2.0)\n".format(op_name, topic_name))
-                    file.write("    observe_and_check = py_trees.composites.Sequence(\"ObserveAndCheck_{0}\")\n".format(op_name))
-                    file.write("    observe_table_action = ObserveTableAction(\"ObserveTableAction_{0}\")\n".format(op_name))
-                    file.write("    check_aruco_again = CheckArucoDetected(\"CheckAruco_{0}_Again\", topic_name=\"{1}\", timeout=2.0)\n".format(op_name, topic_name))
-                    file.write("    observe_and_check.add_children([observe_table_action, check_aruco_again])\n")
-                    file.write("    detection_selector.add_children([check_aruco, observe_and_check])\n")
-                    file.write("    {0}.add_child(detection_selector)\n".format(pick_sequence_name))
-                    file.write("    {0}.add_children([\n".format(pick_sequence_name))
-                    file.write("        PreGraspArmRightAction(\"PreGraspArmRight_{0}\"),\n".format(op_name))
-                    file.write("        moveitAruco(\"MoveItAruco_{0}\", {1}),\n".format(op_name, marker_id_var))
-                    file.write("        RotateBeforeGrasp(\"RotateBeforeGrasp_{0}\"),\n".format(op_name))
-                    file.write("        FinalGrasp(\"FinalGrasp_{0}\"),\n".format(op_name))
-                    file.write("        CloseGripperRight(\"CloseGripperRight_{0}\"),\n".format(op_name))
-                    file.write("        ArmRightHome(\"ArmRightHome_{0}\"),\n".format(op_name))
-                    file.write("        LookForwardAndRaise(\"LookForwardAndRaise_{0}\")\n".format(op_name))
-                    file.write("    ])\n\n")
+        # ----------------------------------------------------
+        # Recovery-only plan
+        # ----------------------------------------------------
 
-                    # Générer le décorateur pour pick avec les on_failure_predicates et on_failure_remove_predicates
-                    pick_decorator_name = "PickDecorator_{0}".format(op_name)
-                    file.write("    {0} = KBUpdateDecorator(\n".format(pick_decorator_name))
-                    file.write("        name=\"{0}\",\n".format(pick_decorator_name))
-                    file.write("        on_success_predicates=[('holding', {{'a': '{0}', 't': '{1}'}}), ('{2}', {{}})],\n".format(
-                        predicate_params["a"], predicate_params["t"], predicate_name_done))
-                    # Ajout des on_failure_predicates et on_failure_remove_predicates
-                    file.write("        on_failure_predicates=[('tool_at', {{'t': '{0}', 'l': '{1}'}})],\n".format(
-                        details["tool"], opposite_loc))
-                    file.write("        on_failure_remove_predicates=[('tool_at', {{'t': '{0}', 'l': '{1}'}})],\n".format(
-                        details["tool"], original_location))
-                    file.write("        child={0}\n".format(pick_sequence_name))
-                    file.write("    )\n\n")
-                    file.write("    decorators.append({0})\n\n".format(pick_decorator_name))
-                    decorator_names.append(pick_decorator_name)
+        else:
 
-                elif action_type == "place":
-                    # Récupérer le marker_id et le topic_name pour le marqueur à détecter
-                    marker_id = knowledge_base.get(base_op_key, {}).get('place_aruco_frame', 0)
-                    topic_name = marker_id_to_topic.get(marker_id, "/aruco_single_1/pose")  # Valeur par défaut
+            # Reuse the active execution blackboard.
 
-                    # Générer la séquence de place
-                    file.write("    # Séquence de place pour {0}\n".format(op_name))
-                    place_sequence_name = "PlaceSequence_{0}".format(op_name)
-                    file.write("    {0} = py_trees.composites.Sequence(\"{0}\")\n".format(place_sequence_name))
-                    file.write("    {0}.add_children([\n".format(place_sequence_name))
-                    file.write("        moveitAruco(\"MoveItPlace_{0}\", {1}),\n".format(op_name, marker_id_var))
-                    file.write("        OpenGripperRight(\"OpenGripperRight_{0}\"),\n".format(op_name))
-                    file.write("        ArmRightHome(\"ArmRightHome_{0}\"),\n".format(op_name))
-                    file.write("        LookForwardAndRaise(\"LookForwardAndRaise_{0}\")\n".format(op_name))
-                    file.write("    ])\n\n")
+            for entry in (
+                robot,
+                "current",
+                tool_key
+            ):
 
-                    # Générer le décorateur pour place avec les on_failure_predicates et on_failure_remove_predicates
-                    place_decorator_name = "PlaceDecorator_{0}".format(op_name)
-                    file.write("    {0} = KBUpdateDecorator(\n".format(place_decorator_name))
-                    file.write("        name=\"{0}\",\n".format(place_decorator_name))
-                    file.write("        on_success_predicates=[('tool_at', {{'t': '{0}', 'l': '{1}'}}), ('{2}', {{}})],\n".format(
-                        predicate_params["t"], location, predicate_name_done))
-                    file.write("        on_success_remove_predicates=[('holding', {{'a': '{0}', 't': '{1}'}})],\n".format(
-                        predicate_remove[1]["a"], predicate_remove[1]["t"]))
-                    # Ajout des on_failure_predicates et on_failure_remove_predicates
-                    file.write("        on_failure_predicates=[('holding', {{'a': '{0}', 't': '{1}'}})],\n".format(
-                        details["agent"], details["tool"]))
-                    file.write("        on_failure_remove_predicates=[('tool_at', {{'t': '{0}', 'l': '{1}'}})],\n".format(
-                        details["tool"], original_location))
-                    file.write("        child={0}\n".format(place_sequence_name))
-                    file.write("    )\n\n")
-                    file.write("    decorators.append({0})\n\n".format(place_decorator_name))
-                    decorator_names.append(place_decorator_name)
+                node(
+                    sequence,
+                    "WasEntryUpdated",
 
-        # Ajouter tous les décorateurs au root dans l'ordre
-        file.write("    # Ajouter les décorateurs au root\n")
-        file.write("    root.add_children([\n")
-        for decorator_name in decorator_names:
-            file.write("        {},\n".format(decorator_name))
-        file.write("    ])\n\n")
-        file.write("    return root\n\n")
+                    entry=entry
+                )
 
-        # ==================================
-        # Fonction principale
-        # ==================================
-        file.write("# ==================================\n")
-        file.write("# Boucle principale\n")
-        file.write("# ==================================\n\n")
-        file.write("def main():\n")
-        file.write("    rospy.init_node('behavior_tree_tiago', anonymous=True, log_level=rospy.INFO)\n\n")
-        file.write("    # Créer le Behavior Tree\n")
-        file.write("    bt_root = create_behavior_tree()\n")
-        file.write("    bt = py_trees_ros.trees.BehaviourTree(bt_root)\n\n")
-        file.write("    # Afficher l'arbre en ASCII\n")
-        file.write("    tree_ascii = py_trees.display.ascii_tree(bt.root)\n")
-        file.write("    rospy.loginfo(\"\\n\" + tree_ascii)\n\n")
-        file.write("    # Configurer l'arbre\n")
-        file.write("    bt.setup(timeout=15)\n\n")
-        file.write("    rospy.loginfo('Lancement de l\\'arbre de comportements')\n\n")
-        file.write("    # Boucle principale\n")
-        file.write("    rate = rospy.Rate(10)\n")
-        file.write("    while not rospy.is_shutdown():\n")
-        file.write("        bt.tick()\n")
-        file.write("        tree_status = bt.root.status\n\n")
-        file.write("        if tree_status == py_trees.common.Status.RUNNING:\n")
-        file.write("            rospy.loginfo('Behavior Tree en cours d\\'exécution...')\n")
-        file.write("        elif tree_status == py_trees.common.Status.FAILURE:\n")
-        file.write("            rospy.loginfo('Behavior Tree terminé avec statut : FAILURE')\n")
-        file.write("            break  # Arrêter la boucle en cas de FAILURE\n")
-        file.write("        elif tree_status == py_trees.common.Status.SUCCESS:\n")
-        file.write("            rospy.loginfo('Behavior Tree terminé avec statut : SUCCESS')\n")
-        file.write("            break  # Arrêter la boucle en cas de SUCCESS\n")
-        file.write("        rate.sleep()\n\n")
-        file.write("if __name__ == '__main__':\n")
-        file.write("    main()\n")
+            task = sequence
 
-def main():
-    plan_file = "/home/admin-local/eXoBot_ws/src/rosplan_demos/rosplan_demos/common/plan.pddl"
-    actions_dict, tool_to_op = parse_pddl_plan(plan_file)
-    actions_dict = filter_actions(actions_dict)  # Ajout du filtrage des actions
-    output_file = "/home/admin-local/tiago_dual_public_ws/src/my_tiago_project/scripts/behavior_tree_autoV2.py"
-    create_behavior_tree_file(actions_dict, tool_to_op, output_file)
-    print("Behavior Tree file '{0}' generated successfully.".format(output_file))
+        # ----------------------------------------------------
+        # Pick and stochastic recovery
+        # ----------------------------------------------------
+
+        if legacy:
+
+            add_s2_pick(
+                task,
+                current_block.pick_action,
+                binding,
+                max_attempts
+            )
+
+        else:
+
+            # Check the initial tool configuration.
+
+            node(
+                task,
+                "ScriptCondition",
+
+                code=f"{tool_key} == '{tool}'"
+            )
+
+            add_restore_pick(
+                task,
+                current_block,
+                binding,
+                part,
+                max_attempts
+            )
+
+        # ----------------------------------------------------
+        # Common Place operation
+        # ----------------------------------------------------
+
+        add_s2_place(
+            task,
+            current_block.place_action,
+            binding,
+            tool_key,
+            tool
+        )
+
+        # Reject an empty detection list.
+
+        if not legacy and current_block.camera:
+
+            node(
+                task,
+                "Script",
+
+                code="s2_processed = true"
+            )
+
+            node(
+                cycle,
+                "ScriptCondition",
+
+                code="s2_processed == true"
+            )
+
+    return render_tree(root)
+
+
+# ============================================================
+# 14. Complete XML generation
+# ============================================================
+
+def generate_xml(
+    blocks: List[ActionBlock],
+    max_attempts: int = 2
+) -> str:
+
+    if not blocks:
+
+        raise ValueError(
+            "Cannot generate an empty Behavior Tree."
+        )
+
+    if max_attempts not in (1, 2):
+
+        raise ValueError(
+            "Invalid recovery attempt count."
+        )
+
+    # --------------------------------------------------------
+    # Original S2 and RESTORE plans
+    # --------------------------------------------------------
+
+    if any(b.is_s2 for b in blocks):
+
+        if not all(b.is_s2 for b in blocks):
+
+            raise ValueError(
+                "Mixed S2 and tool blocks are not supported."
+            )
+
+        return generate_s2_xml(
+            blocks,
+            max_attempts
+        )
+
+    # --------------------------------------------------------
+    # Previous P3 XML generation
+    # --------------------------------------------------------
+
+    lines = [
+
+        '<?xml version="1.0" encoding="UTF-8"?>',
+
+        f'<root BTCPP_format="4" '
+        f'main_tree_to_execute="{TREE_ID}">',
+
+        f'  <BehaviorTree ID="{TREE_ID}">',
+
+        '    <Sequence name="Sequence_Generated_plan">',
+
+    ]
+
+    for block in blocks:
+
+        if block.is_control:
+
+            lines += emit_control_block(
+                block,
+                3
+            )
+
+        elif block.is_recovery:
+
+            lines += emit_recovery_block(
+                block,
+                3
+            )
+
+        elif block.is_pick_place:
+
+            lines += emit_pick_place_block(
+                block,
+                3
+            )
+
+        elif block.is_simple_operation:
+
+            lines += emit_simple_block(
+                block,
+                3
+            )
+
+        else:
+
+            raise ValueError(
+                f"Unsupported block: {block.body}"
+            )
+
+    lines += [
+
+        "    </Sequence>",
+
+        "  </BehaviorTree>",
+
+        "",
+
+        "  <TreeNodesModel>",
+
+        '    <Decorator ID="UpdateKB" editable="true"/>',
+
+        "  </TreeNodesModel>",
+
+        "",
+
+        "</root>",
+
+        "",
+
+    ]
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# 15. Main program
+# ============================================================
+
+def main() -> None:
+
+    parser = argparse.ArgumentParser(
+
+        description=(
+            "RESTORE - Stochastic V1 - "
+            "Automatic Behavior Tree generation from POPF plans"
+        )
+    )
+
+    parser.add_argument(
+        "plan",
+
+        type=Path,
+
+        nargs="?",
+
+        default=Path("plan.txt"),
+
+        help="Input POPF temporal plan"
+    )
+
+    parser.add_argument(
+        "-o",
+        "--output",
+
+        type=Path,
+
+        help="Output Behavior Tree XML file"
+    )
+
+    parser.add_argument(
+        "--max-attempts",
+
+        type=int,
+
+        choices=(1, 2),
+
+        help="Maximum number of stochastic recovery attempts"
+    )
+
+    args = parser.parse_args()
+
+    try:
+
+        # Read the temporal plan.
+
+        actions = parse_plan(args.plan)
+
+        # Group operations into logical blocks.
+
+        blocks = group_blocks(actions)
+
+        if (
+            args.max_attempts
+            and not blocks[0].is_s2
+        ):
+
+            raise ValueError(
+                "--max-attempts requires an S2 plan."
+            )
+
+        # Generate the Behavior Tree.
+
+        xml = generate_xml(
+            blocks,
+            args.max_attempts or 2
+        )
+
+        # Validate the XML structure.
+
+        root = ET.fromstring(xml)
+
+        tree_id = root.get(
+            "main_tree_to_execute"
+        )
+
+        # Generate the XML next to the input plan.
+
+        output = (
+            args.output
+            or args.plan.with_name(
+                tree_id + ".xml"
+            )
+        )
+
+        if output.resolve() == args.plan.resolve():
+
+            raise ValueError(
+                "Input and output files must be different."
+            )
+
+        if output.suffix.lower() != ".xml":
+
+            raise ValueError(
+                "The output file must have an XML extension."
+            )
+
+        output.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        output.write_text(
+            xml,
+            encoding="utf-8"
+        )
+
+        # Generation report
+
+        query_count = len(
+            root.findall(".//QueryAction")
+        )
+
+        print()
+        print("===== RESTORE P3 =====")
+        print(f"Tree ID       : {tree_id}")
+        print(f"Plan actions  : {len(actions)}")
+        print(f"Action blocks : {len(blocks)}")
+        print(f"Query actions : {query_count}")
+        print(f"Generated XML : {output.resolve()}")
+
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        ET.ParseError
+    ) as error:
+
+        parser.error(str(error))
+
 
 if __name__ == "__main__":
     main()
